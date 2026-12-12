@@ -8,6 +8,7 @@ import argparse, ctypes, datetime, hashlib, os, platform, re, shutil, signal, su
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 MAC = platform.system() == "Darwin"
+WIN = platform.system() == "Windows"
 logf = None
 
 
@@ -136,6 +137,163 @@ def shoot_mac(pid, path, warned):
     return ok
 
 
+
+# ---------- Windows: a private desktop ----------
+# The program runs on its own desktop (CreateDesktop + STARTUPINFO.lpDesktop): its windows cannot take the user's focus,
+# cover the user's screen, or be reached by the user's input. Screenshots are PrintWindow(PW_RENDERFULLCONTENT).
+if WIN:
+    from ctypes import wintypes as wt
+    import struct, zlib
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    HANDLE = ctypes.c_void_p
+    u32.CreateDesktopW.restype = HANDLE
+    u32.CreateDesktopW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, HANDLE, wt.DWORD, wt.DWORD, HANDLE]
+    u32.CloseDesktop.argtypes = [HANDLE]
+    u32.SetThreadDesktop.argtypes = [HANDLE]
+    u32.GetThreadDesktop.restype = HANDLE
+    u32.GetForegroundWindow.restype = HANDLE
+    u32.GetWindowThreadProcessId.argtypes = [HANDLE, ctypes.POINTER(wt.DWORD)]
+    u32.IsWindowVisible.argtypes = [HANDLE]
+    u32.GetWindowRect.argtypes = [HANDLE, ctypes.POINTER(wt.RECT)]
+    u32.GetWindowLongW.argtypes = [HANDLE, ctypes.c_int]
+    u32.GetWindowTextW.argtypes = [HANDLE, wt.LPWSTR, ctypes.c_int]
+    u32.GetDC.restype = HANDLE
+    u32.GetDC.argtypes = [HANDLE]
+    u32.ReleaseDC.argtypes = [HANDLE, HANDLE]
+    u32.PrintWindow.argtypes = [HANDLE, HANDLE, wt.UINT]
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, HANDLE, wt.LPARAM)
+    u32.EnumDesktopWindows.argtypes = [HANDLE, WNDENUMPROC, wt.LPARAM]
+    g32.CreateCompatibleDC.restype = HANDLE
+    g32.CreateCompatibleDC.argtypes = [HANDLE]
+    g32.CreateCompatibleBitmap.restype = HANDLE
+    g32.CreateCompatibleBitmap.argtypes = [HANDLE, ctypes.c_int, ctypes.c_int]
+    g32.SelectObject.restype = HANDLE
+    g32.SelectObject.argtypes = [HANDLE, HANDLE]
+    g32.DeleteObject.argtypes = [HANDLE]
+    g32.DeleteDC.argtypes = [HANDLE]
+    g32.GetDIBits.argtypes = [HANDLE, HANDLE, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+    k32.WaitForSingleObject.argtypes = [HANDLE, wt.DWORD]
+    k32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(wt.DWORD)]
+    k32.TerminateProcess.argtypes = [HANDLE, wt.UINT]
+    k32.CloseHandle.argtypes = [HANDLE]
+    k32.SetHandleInformation.argtypes = [HANDLE, wt.DWORD, wt.DWORD]
+    k32.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, HANDLE, HANDLE, wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR, HANDLE, HANDLE]
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR), ("lpTitle", wt.LPWSTR),
+                    ("dwX", wt.DWORD), ("dwY", wt.DWORD), ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD),
+                    ("dwXCountChars", wt.DWORD), ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD),
+                    ("dwFlags", wt.DWORD), ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD), ("lpReserved2", HANDLE),
+                    ("hStdInput", HANDLE), ("hStdOutput", HANDLE), ("hStdError", HANDLE)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", HANDLE), ("hThread", HANDLE), ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                    ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                    ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                    ("biClrImportant", wt.DWORD)]
+
+    class WinProc:
+        """The program's process, with the poll/terminate the main loop needs."""
+        def __init__(self, cmd, env, desktop, logfile):
+            si = STARTUPINFOW(); si.cb = ctypes.sizeof(si)
+            si.dwFlags = 0x100 | 0x1   # STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+            si.wShowWindow = 4         # SW_SHOWNOACTIVATE
+            if desktop:
+                si.lpDesktop = desktop
+            fh = msvcrt.get_osfhandle(logfile.fileno())
+            k32.SetHandleInformation(fh, 1, 1)
+            nul = open(os.devnull, "r"); nh = msvcrt.get_osfhandle(nul.fileno()); k32.SetHandleInformation(nh, 1, 1)
+            si.hStdInput, si.hStdOutput, si.hStdError = nh, fh, fh
+            block = "".join("%s=%s\0" % kv for kv in env.items()) + "\0"
+            envbuf = ctypes.create_unicode_buffer(block, len(block))
+            pi = PROCESS_INFORMATION()
+            line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+            # CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW is not used: GUI programs need no console
+            ok = k32.CreateProcessW(None, line, None, None, True, 0x400 | 0x200, envbuf, None, ctypes.byref(si), ctypes.byref(pi))
+            if not ok:
+                raise SystemExit("bgrun: CreateProcess failed: error %d" % ctypes.get_last_error())
+            self.h, self.pid = pi.hProcess, pi.dwProcessId
+            k32.CloseHandle(pi.hThread)
+            self._nul = nul; self.rc = None
+
+        def poll(self):
+            if self.rc is None and k32.WaitForSingleObject(self.h, 0) == 0:
+                c = wt.DWORD(); k32.GetExitCodeProcess(self.h, ctypes.byref(c)); self.rc = c.value
+            return self.rc
+
+        def terminate(self):
+            if self.poll() is None:
+                k32.TerminateProcess(self.h, 1)
+                k32.WaitForSingleObject(self.h, 3000)
+
+    def win_front():
+        """(pid, title) of the foreground window on the desktop bgrun itself runs on (the user's)."""
+        h = u32.GetForegroundWindow()
+        if not h:
+            return (0, "")
+        pid = wt.DWORD(); u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        buf = ctypes.create_unicode_buffer(128); u32.GetWindowTextW(h, buf, 128)
+        return (pid.value, buf.value)
+
+    def win_windows(hdesk, pid):
+        res = []
+        def cb(h, _):
+            p = wt.DWORD(); u32.GetWindowThreadProcessId(h, ctypes.byref(p))
+            if p.value == pid:
+                r = wt.RECT(); u32.GetWindowRect(h, ctypes.byref(r))
+                res.append(dict(id=h, x=r.left, y=r.top, w=r.right - r.left, h=r.bottom - r.top,
+                                on=int(bool(u32.IsWindowVisible(h)))))
+            return True
+        u32.EnumDesktopWindows(hdesk, WNDENUMPROC(cb), 0)
+        return res
+
+    def write_png(path, w, h, bgra):
+        rgb = bytearray(w * h * 3)
+        rgb[0::3] = bgra[2::4]; rgb[1::3] = bgra[1::4]; rgb[2::3] = bgra[0::4]
+        raw = b"".join(b"\0" + bytes(rgb[y * w * 3:(y + 1) * w * 3]) for y in range(h))
+        def chunk(t, d):
+            c = struct.pack(">I", len(d)) + t + d
+            return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+        open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                               + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+
+    def shoot_win(hdesk, pid, path, flags=2):
+        ws = [w for w in win_windows(hdesk, pid) if w["w"] > 64 and w["h"] > 64 and w["on"]]
+        if not ws:
+            log("screenshot: no visible window yet for pid %d" % pid)
+            return False
+        w = max(ws, key=lambda w: w["w"] * w["h"])
+        sdc = u32.GetDC(None)
+        mdc = g32.CreateCompatibleDC(sdc)
+        bmp = g32.CreateCompatibleBitmap(sdc, w["w"], w["h"])
+        old = g32.SelectObject(mdc, bmp)
+        ok = u32.PrintWindow(w["id"], mdc, flags)
+        bi = BITMAPINFOHEADER(); bi.biSize = ctypes.sizeof(bi); bi.biWidth = w["w"]; bi.biHeight = -w["h"]
+        bi.biPlanes = 1; bi.biBitCount = 32
+        buf = (ctypes.c_ubyte * (w["w"] * w["h"] * 4))()
+        g32.GetDIBits(mdc, bmp, 0, w["h"], buf, ctypes.byref(bi), 0)
+        g32.SelectObject(mdc, old); g32.DeleteObject(bmp); g32.DeleteDC(mdc); u32.ReleaseDC(None, sdc)
+        write_png(path, w["w"], w["h"], bytes(buf))
+        log("screenshot %s window %#x %dx%d at (%d,%d) PrintWindow %s" % (os.path.basename(path), w["id"], w["w"], w["h"], w["x"], w["y"], "ok" if ok else "FAILED"))
+        return bool(ok)
+
+    def idle_seconds():
+        class LII(ctypes.Structure):
+            _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+        li = LII(); li.cbSize = ctypes.sizeof(li)
+        u32.GetLastInputInfo.argtypes = [ctypes.POINTER(LII)]
+        u32.GetLastInputInfo(ctypes.byref(li))
+        return (k32.GetTickCount() - li.dwTime) / 1000.0
+    k32.GetTickCount.restype = wt.DWORD
+    k32.GetCurrentThreadId.restype = wt.DWORD
+    import msvcrt
+
+
 # ---------- main ----------
 def main():
     global logf
@@ -148,6 +306,7 @@ def main():
     ap.add_argument("--allow-sound", action="store_true")
     ap.add_argument("--poll", type=float, default=0.15, help="seconds between front-app checks")
     ap.add_argument("--abort-on-front", action="store_true", help="stop the program the moment it becomes frontmost")
+    ap.add_argument("--same-desktop", action="store_true", help="Windows: run on the user's own desktop (only for the break check)")
     ap.add_argument("--no-godot-args", action="store_true", help="do not add Godot's own switches")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args()
@@ -164,6 +323,8 @@ def main():
     is_godot = "godot" in os.path.basename(os.path.realpath(prog)).lower()
     if is_godot and not a.no_godot_args:
         extra = ["--windowed", "--resolution", "%dx%d" % (w, h)]
+        if WIN and "--rendering-driver" not in cmd:
+            extra += ["--rendering-driver", "vulkan"]   # PrintWindow cannot capture OpenGL windows on a private desktop (README)
         if not a.allow_sound:
             extra += ["--audio-driver", "Dummy"]
         cmd = [cmd[0]] + extra + cmd[1:]
@@ -191,10 +352,21 @@ def main():
         if not perm and (shots or a.shot_every):
             log("WARNING: Screen Recording permission is not granted to this terminal; screenshots may be blank or fail. "
                 "Grant it in System Settings > Privacy & Security > Screen & System Audio Recording.")
-    else:
+    elif not WIN:
         xvfb = start_xvfb(env, w, h)
 
-    before = front_app() if MAC else (0, "")
+    hdesk = None; dname = None
+    if WIN:
+        u32.SetProcessDPIAware()
+        if a.same_desktop:
+            log("WARNING: --same-desktop: the program runs on the user's own desktop, unprotected")
+        else:
+            dname = "bgrun-%d" % os.getpid()
+            hdesk = u32.CreateDesktopW(dname, None, None, 0, 0x10000000, None)  # GENERIC_ALL
+            if not hdesk:
+                raise SystemExit("bgrun: CreateDesktop failed: error %d" % ctypes.get_last_error())
+            log("private desktop %s" % dname)
+    before = front_app() if MAC else (win_front() if WIN else (0, ""))
     log("front before: %s (pid %d)" % (before[1], before[0]))
     log("run: %s" % " ".join(cmd))
     plog = os.path.join(a.out, "program.log")
@@ -209,6 +381,11 @@ def main():
         p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         child = p.pid
         log("started pid %d from %s" % (p.pid, app))
+    elif WIN:
+        out = open(plog, "w")
+        p = WinProc(cmd, env, dname, out)
+        child = p.pid
+        log("started pid %d%s" % (p.pid, " on desktop " + dname if dname else " on the user's desktop"))
     else:
         out = open(plog, "w")
         p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
@@ -226,8 +403,8 @@ def main():
                 stop(p, target)
                 rc = 124
                 break
-            if MAC:
-                f = front_app()
+            if MAC or WIN:
+                f = front_app() if MAC else win_front()
                 if f != last_front:
                     log("front changed: %s (pid %d)" % (f[1], f[0]))
                     last_front = f
@@ -244,7 +421,7 @@ def main():
             for _ in due[:1]:
                 n += 1
                 path = os.path.join(a.out, "shot-%02d.png" % n)
-                ok = shoot_mac(child, path, None) if MAC else shoot_linux(env, path)
+                ok = shoot_mac(child, path, None) if MAC else (shoot_win(hdesk or u32.GetThreadDesktop(k32.GetCurrentThreadId()), child, path) if WIN else shoot_linux(env, path))
                 if ok: shot_files.append(path)
             time.sleep(a.poll)
     except KeyboardInterrupt:
@@ -252,8 +429,14 @@ def main():
     finally:
         if xvfb: xvfb.terminate()
     if rc is None: rc = p.poll()
-    after = front_app() if MAC else (0, "")
+    if WIN:
+        p.terminate()
+        if hdesk: u32.CloseDesktop(hdesk)
+    after = front_app() if MAC else (win_front() if WIN else (0, ""))
     log("front after: %s (pid %d)" % (after[1], after[0]))
+    if WIN:
+        log("front check: %s (program was frontmost in %d polls)" % ("PASS" if not stole and after[0] == before[0] else "FAIL", stole))
+        log("audio: %s" % ("sound allowed" if a.allow_sound else "dummy driver forced (SDL_AUDIO_DRIVER=dummy, Godot --audio-driver Dummy); output starts are not counted on Windows"))
     if MAC:
         log("front check: %s (program was frontmost in %d polls)" % ("PASS" if not stole and after == before else "FAIL", stole))
         summary = [l for l in open(shimlog) if l.startswith("audio:")]
@@ -262,12 +445,32 @@ def main():
         for l in open(shimlog):
             logf.write(l)
     for s in shot_files:
-        log("png %s nonblank=%s" % (s, png_nonblank(s) if MAC else "?"))
+        log("png %s nonblank=%s" % (s, png_nonblank(s) if MAC else (win_nonblank(s) if WIN else "?")))
     log("exit code %d" % rc)
     sys.exit(rc)
 
 
+def win_nonblank(path):
+    """True when the PNG (as written by bgrun) has more than one color, or one color that is not black or white."""
+    try:
+        d = open(path, "rb").read(); i = d.index(b"IHDR")
+        w, h = struct.unpack(">II", d[i + 4:i + 12])
+        i = d.index(b"IDAT"); n = struct.unpack(">I", d[i - 4:i])[0]
+        raw = zlib.decompress(d[i + 4:i + 4 + n]); stride = w * 3 + 1
+        px = set()
+        for y in range(0, h, max(1, h // 40)):
+            row = raw[y * stride + 1:(y + 1) * stride]
+            for x in range(0, w, max(1, w // 40)):
+                px.add(row[x * 3:x * 3 + 3])
+        return len(px) > 1 or px.pop() not in (b"\0\0\0", b"\xff\xff\xff")
+    except Exception:
+        return False
+
+
 def stop(p, pid):
+    if WIN:
+        p.terminate()
+        return
     try:
         if pid: os.kill(pid, signal.SIGTERM)
         else: os.killpg(p.pid, signal.SIGTERM)
