@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""bgrun: run a game for a test in a real window that stays in the background.
+
+Never frontmost, never keyboard focus, never fullscreen, no sound, screenshots while covered.
+Test-only: never ship it with a game; nothing is signed except throwaway ad hoc copies.
+"""
+import argparse, ctypes, datetime, hashlib, os, platform, re, shutil, signal, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+MAC = platform.system() == "Darwin"
+logf = None
+
+
+def log(msg):
+    line = "[bgrun %s] %s" % (datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3], msg)
+    print(line, file=sys.stderr, flush=True)
+    if logf:
+        logf.write(line + "\n"); logf.flush()
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+# ---------- macOS helpers ----------
+def front_app():
+    """(pid, name) of the frontmost app via lsappinfo."""
+    try:
+        asn = run(["lsappinfo", "front"]).stdout.strip()
+        if not asn:
+            return (0, "?")
+        info = run(["lsappinfo", "info", "-only", "pid", "-only", "name", asn]).stdout
+        pid = re.search(r'"pid"\s*=\s*(\d+)', info)
+        name = re.search(r'"LSDisplayName"\s*=\s*"([^"]*)"', info)
+        return (int(pid.group(1)) if pid else 0, name.group(1) if name else asn)
+    except Exception:
+        return (0, "?")
+
+
+def hardened(path):
+    out = run(["codesign", "-dv", path]).stderr
+    m = re.search(r"flags=0x[0-9a-f]+\(([^)]*)\)", out)
+    return bool(m and "runtime" in m.group(1))
+
+
+def unhardened_copy(path):
+    """A throwaway ad hoc signed copy (no hardened runtime) of an executable, cached by its hash."""
+    h = hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
+    cache = os.environ.get("BGRUN_CACHE", os.path.expanduser("~/.cache/bgrun"))
+    os.makedirs(cache, exist_ok=True)
+    dst = os.path.join(cache, "%s-%s" % (h, os.path.basename(path)))
+    if not os.path.exists(dst):
+        shutil.copy2(path, dst)
+        r = run(["codesign", "-f", "-s", "-", dst])
+        if r.returncode:
+            raise SystemExit("bgrun: could not re-sign the copy: " + r.stderr)
+        log("hardened runtime: ran from an ad hoc signed copy %s" % dst)
+    else:
+        log("hardened runtime: reusing cached copy %s" % dst)
+    return dst
+
+
+def make_wrapper(binary):
+    """A cached LSUIElement .app around a copy of the binary (bgrun-<name>.app, id local.bgrun.<name>),
+    executed directly so the terminal stays the responsible process. Copy refreshed when the binary changes."""
+    ui = os.environ.get("BGRUN_NO_LSUIELEMENT") is None
+    name = os.path.basename(binary)
+    h = hashlib.sha256(open(binary, "rb").read() + (b"ui" if ui else b"noui")).hexdigest()
+    app = os.path.join(os.environ.get("BGRUN_CACHE", os.path.expanduser("~/.cache/bgrun")), "bgrun-%s%s.app" % (name, "" if ui else "-noui"))
+    exe = os.path.join(app, "Contents", "MacOS", name)
+    stamp = app + ".sha256"
+    if not (os.path.exists(exe) and os.path.exists(stamp) and open(stamp).read() == h):
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
+        shutil.copy2(binary, exe)
+        plist = ('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                 '<key>CFBundleIdentifier</key><string>local.bgrun.%s</string>'
+                 '<key>CFBundleExecutable</key><string>%s</string><key>CFBundleName</key><string>%s</string>'
+                 '<key>CFBundlePackageType</key><string>APPL</string>'
+                 '<key>LSUIElement</key><%s/><key>LSBackgroundOnly</key><false/>'
+                 '<key>NSHighResolutionCapable</key><true/></dict></plist>') % (re.sub(r"[^A-Za-z0-9.-]", "-", name), name, name, "true" if ui else "false")
+        open(os.path.join(app, "Contents", "Info.plist"), "w").write(plist)
+        r = run(["codesign", "-f", "-s", "-", app])
+        if r.returncode:
+            raise SystemExit("bgrun: could not sign the wrapper: " + r.stderr)
+        open(stamp, "w").write(h)
+        log("made wrapper app %s (LSUIElement=%s)" % (app, ui))
+    return app, exe
+
+
+def find_pid(exe):
+    r = run(["pgrep", "-f", exe]).stdout.split()
+    return int(r[0]) if r else 0
+
+
+def have_screen_permission():
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        return bool(cg.CGPreflightScreenCaptureAccess())
+    except Exception:
+        return True
+
+
+def windows(pid):
+    out = run([os.path.join(HERE, "build", "bgrun-winlist"), str(pid)]).stdout
+    res = []
+    for l in out.splitlines():
+        p = l.split()
+        if len(p) == 7:
+            res.append(dict(id=int(p[0]), x=int(p[1]), y=int(p[2]), w=int(p[3]), h=int(p[4]), layer=int(p[5]), on=int(p[6])))
+    return res
+
+
+def png_nonblank(path):
+    """True when the PNG holds more than one color (checked through sips + a raw dump)."""
+    try:
+        raw = path + ".bmp"
+        subprocess.run(["sips", "-s", "format", "bmp", path, "--out", raw], capture_output=True)
+        d = open(raw, "rb").read(); os.remove(raw)
+        body = d[54:]
+        step = max(4, (len(body) // 4000) // 4 * 4)
+        return len(set(body[i:i + 3] for i in range(0, len(body) - 3, step))) > 1
+    except Exception:
+        return False
+
+
+def shoot_mac(pid, path, warned):
+    ws = [w for w in windows(pid) if w["w"] > 64 and w["h"] > 64 and w["layer"] == 0]
+    if not ws:
+        log("screenshot: no window yet for pid %d" % pid)
+        return False
+    w = max(ws, key=lambda w: w["w"] * w["h"])
+    r = run(["screencapture", "-l", str(w["id"]), "-x", "-o", path])
+    ok = r.returncode == 0 and os.path.exists(path)
+    log("screenshot %s window %d %dx%d at (%d,%d) %s" % (os.path.basename(path), w["id"], w["w"], w["h"], w["x"], w["y"], "ok" if ok else "FAILED " + r.stderr.strip()))
+    return ok
+
+
+# ---------- main ----------
+def main():
+    global logf
+    ap = argparse.ArgumentParser(prog="bgrun", usage="bgrun [options] -- <program> [args]")
+    ap.add_argument("--shot-every", type=float, default=0, help="screenshot every N seconds")
+    ap.add_argument("--shot-at", default="", help="screenshots at T1,T2,... seconds")
+    ap.add_argument("--out", default="bgrun-out", help="folder for PNGs and bgrun.log")
+    ap.add_argument("--size", default="960x600", help="window size, WxH")
+    ap.add_argument("--timeout", type=float, default=20, help="stop the program after S seconds (exit 124)")
+    ap.add_argument("--allow-sound", action="store_true")
+    ap.add_argument("--poll", type=float, default=0.15, help="seconds between front-app checks")
+    ap.add_argument("--abort-on-front", action="store_true", help="stop the program the moment it becomes frontmost")
+    ap.add_argument("--no-godot-args", action="store_true", help="do not add Godot's own switches")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        ap.error("no program given after --")
+    os.makedirs(a.out, exist_ok=True)
+    logf = open(os.path.join(a.out, "bgrun.log"), "a")
+    shots = sorted(float(t) for t in a.shot_at.split(",") if t)
+    w, h = (int(x) for x in a.size.split("x"))
+    env = dict(os.environ)
+    prog = shutil.which(cmd[0]) or cmd[0]
+    cmd[0] = prog
+    is_godot = "godot" in os.path.basename(os.path.realpath(prog)).lower()
+    if is_godot and not a.no_godot_args:
+        extra = ["--windowed", "--resolution", "%dx%d" % (w, h)]
+        if not a.allow_sound:
+            extra += ["--audio-driver", "Dummy"]
+        cmd = [cmd[0]] + extra + cmd[1:]
+    xvfb = None
+    if not a.allow_sound:
+        env["SDL_AUDIO_DRIVER"] = "dummy"
+    env["SDL_VIDEO_MAC_FULLSCREEN_SPACES"] = "0"
+    if "BGRUN_BREAK_ACTIVATION" not in env:
+        env["SDL_MAC_BACKGROUND_APP"] = "1"
+    env["SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN"] = "0"
+    shimlog = os.path.join(a.out, "shim.log")
+    open(shimlog, "w").close()
+
+    if MAC:
+        if not os.path.exists(os.path.join(HERE, "build", "libbgrun.dylib")):
+            log("building the shim (make)")
+            subprocess.run(["make", "-C", HERE], check=True, capture_output=True)
+        if hardened(prog):
+            cmd[0] = unhardened_copy(os.path.realpath(prog))
+        env.update(DYLD_INSERT_LIBRARIES=os.path.join(HERE, "build", "libbgrun.dylib"),
+                   BGRUN_LOG=shimlog, BGRUN_SIZE=a.size)
+        if a.allow_sound:
+            env["BGRUN_ALLOW_SOUND"] = "1"
+        perm = have_screen_permission()
+        if not perm and (shots or a.shot_every):
+            log("WARNING: Screen Recording permission is not granted to this terminal; screenshots may be blank or fail. "
+                "Grant it in System Settings > Privacy & Security > Screen & System Audio Recording.")
+    else:
+        xvfb = start_xvfb(env, w, h)
+
+    before = front_app() if MAC else (0, "")
+    log("front before: %s (pid %d)" % (before[1], before[0]))
+    log("run: %s" % " ".join(cmd))
+    plog = os.path.join(a.out, "program.log")
+    child = 0
+    if MAC:
+        app, exe = make_wrapper(cmd[0])
+        r = run(["codesign", "-v", app])
+        if r.returncode:
+            raise SystemExit("bgrun: wrapper signature invalid: " + r.stderr)
+        cmd = [exe] + cmd[1:]
+        out = open(plog, "w")
+        p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        child = p.pid
+        log("started pid %d from %s" % (p.pid, app))
+    else:
+        out = open(plog, "w")
+        p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    t0 = time.time(); last_front = before; stole = 0; n = 0; next_every = a.shot_every or None
+    shot_files = []; rc = None
+    try:
+        while True:
+            rc = p.poll()
+            if rc is not None:
+                break
+            target = p.pid
+            t = time.time() - t0
+            if t > a.timeout:
+                log("timeout %.0fs: stopping pid %d" % (a.timeout, target))
+                stop(p, target)
+                rc = 124
+                break
+            if MAC:
+                f = front_app()
+                if f != last_front:
+                    log("front changed: %s (pid %d)" % (f[1], f[0]))
+                    last_front = f
+                if child and f[0] == child:
+                    stole += 1
+                    if a.abort_on_front:
+                        log("FRONT TAKEN by the program: stopping it")
+                        stop(p, child); rc = 3; break
+            due = []
+            while shots and shots[0] <= t:
+                due.append(shots.pop(0))
+            if next_every and t >= next_every:
+                due.append(t); next_every += a.shot_every
+            for _ in due[:1]:
+                n += 1
+                path = os.path.join(a.out, "shot-%02d.png" % n)
+                ok = shoot_mac(child, path, None) if MAC else shoot_linux(env, path)
+                if ok: shot_files.append(path)
+            time.sleep(a.poll)
+    except KeyboardInterrupt:
+        stop(p, child or p.pid); rc = 130
+    finally:
+        if xvfb: xvfb.terminate()
+    if rc is None: rc = p.poll()
+    after = front_app() if MAC else (0, "")
+    log("front after: %s (pid %d)" % (after[1], after[0]))
+    if MAC:
+        log("front check: %s (program was frontmost in %d polls)" % ("PASS" if not stole and after == before else "FAIL", stole))
+        summary = [l for l in open(shimlog) if l.startswith("audio:")]
+        calls = [l for l in summary if "called" in l]
+        log("audio: %d output-start calls (%s)" % (len(calls), "allowed" if a.allow_sound else "all blocked"))
+        for l in open(shimlog):
+            logf.write(l)
+    for s in shot_files:
+        log("png %s nonblank=%s" % (s, png_nonblank(s) if MAC else "?"))
+    log("exit code %d" % rc)
+    sys.exit(rc)
+
+
+def stop(p, pid):
+    try:
+        if pid: os.kill(pid, signal.SIGTERM)
+        else: os.killpg(p.pid, signal.SIGTERM)
+        p.wait(3)
+    except subprocess.TimeoutExpired:
+        if pid: os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def start_xvfb(env, w, h):
+    """Linux (untested): a private Xvfb on a free display; programs and screenshots use it."""
+    if not shutil.which("Xvfb"):
+        raise SystemExit("bgrun: Xvfb not found (install xvfb)")
+    r, wr = os.pipe()
+    x = subprocess.Popen(["Xvfb", "-displayfd", str(wr), "-screen", "0", "%dx%dx24" % (w, h), "-nolisten", "tcp"],
+                         pass_fds=[wr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(wr)
+    disp = os.read(r, 16).decode().strip()
+    env["DISPLAY"] = ":" + disp
+    log("Xvfb on DISPLAY %s" % env["DISPLAY"])
+    return x
+
+
+def shoot_linux(env, path):
+    for cmd in (["import", "-window", "root", path],):
+        if shutil.which(cmd[0]):
+            r = subprocess.run(cmd, env=env, capture_output=True)
+            ok = r.returncode == 0
+            log("screenshot %s %s" % (os.path.basename(path), "ok" if ok else "FAILED"))
+            return ok
+    log("screenshot: ImageMagick import not found")
+    return False
+
+
+if __name__ == "__main__":
+    main()
